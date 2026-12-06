@@ -29,7 +29,8 @@ const initialFlows = [
   { id: "m2", type: "function", z: "tab2", name: "prep", func: "return msg;", outputs: 1, x: 260, y: 120, g: "ga", wires: [["m3"]] },
   { id: "m3", type: "debug", z: "tab2", name: "out", x: 500, y: 120, g: "gb", wires: [] },
   { id: "m4", type: "function", z: "tab2", name: "unused orphan", func: "return msg;", outputs: 1, x: 140, y: 400, d: true, wires: [] },
-  { id: "tab3", type: "tab", label: "Empty" }
+  { id: "tab3", type: "tab", label: "Empty" },
+  { id: "svc1", type: "api-call-service", z: "tab3", name: "FARO ON", server: "cfgHA", data: { entity_id: "switch.faro_in_cortile_1", area: "CAM02" }, x: 100, y: 100, wires: [] }
 ];
 const flows = JSON.parse(JSON.stringify(initialFlows));
 let deployed = 0;
@@ -330,8 +331,8 @@ try {
   check("layout clean after arrange", j(la4).summary.errors === 0);
 
   // --- legacy deploy/backup/restore path ---
-  const dc2 = await tool("deploy_flows", { flows: [{ id: "tab9", type: "tab", label: "X" }], confirm: true });
-  check("deploy with confirm ok", j(dc2).ok === true && deployed === 22);
+  const dc2 = await tool("deploy_flows", { flows: [{ id: "tab9", type: "tab", label: "X" }], confirm: true, force: true });
+  check("deploy with confirm + force ok (guards overridden)", j(dc2).ok === true && Array.isArray(j(dc2).overridden_guards) && deployed === 22);
 
   const backups = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith(".json"));
   check("backups created", backups.length >= 1);
@@ -347,6 +348,57 @@ try {
   check("call_endpoint", text(ce).includes("diag-ok"));
   const nt = await tool("list_node_types", {});
   check("list_node_types", j(nt)[0].module === "node-red");
+
+  // --- v0.5.1: pre-deploy diff + safety guards ---
+  const sd = await tool("search_nodes", { query: "faro_in_cortile" });
+  check("search_nodes matches the data field (api-call-service)", j(sd).results.some(x => x.id === "svc1" && x.data && x.data.entity_id === "switch.faro_in_cortile_1"));
+  const sd2 = await tool("search_nodes", { query: "CAM02" });
+  check("search_nodes matches inside small object fields", j(sd2).results.some(x => x.id === "svc1"));
+
+  const ge1 = await tool("deploy_flows", { flows: [], confirm: true });
+  check("guard: empty deploy refused, nothing written", ge1.result.isError === true && text(ge1).includes("EMPTY") && deployed === 23);
+
+  const noXY = JSON.parse(JSON.stringify(initialFlows)).map(function (n) { const c = Object.assign({}, n); delete c.x; delete c.y; return c; });
+  const ge2 = await tool("deploy_flows", { flows: noXY, confirm: true });
+  check("guard: x/y drop refused", ge2.result.isError === true && text(ge2).includes("LAYOUT LOSS") && deployed === 23);
+
+  const noCfg = JSON.parse(JSON.stringify(initialFlows)).filter(function (n) { return n.id !== "cfg2"; });
+  const ge3 = await tool("deploy_flows", { flows: noCfg, confirm: true });
+  check("guard: config-node removal refused", ge3.result.isError === true && text(ge3).includes("CONFIG-NODE LOSS") && deployed === 23);
+
+  const partial = initialFlows.filter(function (n) { return n.id === "tab1" || n.z === "tab1"; });
+  const ge4 = await tool("deploy_flows", { flows: partial, confirm: true });
+  check("guard: partial-document deploy refused", ge4.result.isError === true && text(ge4).includes("MASS REMOVAL") && deployed === 23);
+
+  const ge5 = await tool("deploy_flows", { flows: partial, confirm: true, force: true });
+  const ge5j = j(ge5);
+  check("force applies with overridden guards recorded", ge5j.ok === true && Array.isArray(ge5j.overridden_guards) && ge5j.overridden_guards.length >= 2 && deployed === 24);
+
+  const biggestBackup = () => {
+    let best = null, bestN = -1;
+    for (const f of fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith(".json"))) {
+      try { const arr = JSON.parse(fs.readFileSync(path.join(BACKUP_DIR, f), "utf8")); if (Array.isArray(arr) && arr.length > bestN) { bestN = arr.length; best = f; } } catch {}
+    }
+    return best;
+  };
+  const ge6 = await tool("restore_backup", { file: biggestBackup(), confirm: true });
+  check("restore recovers full state after a force deploy", j(ge6).ok === true && deployed === 25);
+
+  fs.writeFileSync(path.join(BACKUP_DIR, "flows-9999-empty.json"), "[]");
+  const ge7 = await tool("restore_backup", { file: "flows-9999-empty.json", confirm: true });
+  check("guard: empty backup refused on restore", ge7.result.isError === true && text(ge7).includes("EMPTY") && deployed === 25);
+
+  const ge8 = await tool("patch_node", { node_id: "n2", patch: { name: "log-diff-test" }, confirm: true });
+  const ge8j = j(ge8);
+  check("patch_node returns pre-deploy diff + diff_file", typeof ge8j.diff === "string" && ge8j.diff.includes("log-diff-test") && !!ge8j.diff_file && ge8j.diff_counts && ge8j.diff_counts.changed === 1 && deployed === 26);
+  check("diff file saved next to the backup", fs.existsSync(path.join(BACKUP_DIR, ge8j.diff_file)) && fs.readFileSync(path.join(BACKUP_DIR, ge8j.diff_file), "utf8").includes("log-diff-test"));
+
+  const ge9 = await tool("deploy_flows", { flows: [], confirm: true, force: true });
+  const ge9j = j(ge9);
+  check("force empty deploy applies with override recorded", ge9j.ok === true && ge9j.overridden_guards.length >= 1 && deployed === 27);
+  const ge10 = await tool("restore_backup", { file: biggestBackup(), confirm: true });
+  const ge10j = j(ge10);
+  check("restore after wipe warns about purged credentials", ge10j.ok === true && String(ge10j.credentials_warning || "").includes("Broker") && deployed === 28);
 
   // --- get_errors: comms monitor ---
   const ge0 = await tool("get_errors", {}); // avvia il monitor

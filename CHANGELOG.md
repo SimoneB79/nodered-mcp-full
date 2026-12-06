@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1 (2026-12-06)
+Pre-deploy diff + safety guards + search fix (after the 2026-12-05 incident: live wiped by an empty deploy_flows, canvas broken by rebuilt arrays, credentials purged).
+
+- mandatory pre-deploy diff: every write computes the full before/after document diff BEFORE deploying; returned in the response (clipped via NODE_RED_MAX_DIFF_CHARS, default 6000) and saved next to the backup as flows-<ts>-pre-deploy.diff.txt (rotated together with its backup).
+- safety guards (refuse with NOTHING written, override with force:true; overridden guards are reported in the response):
+  - EMPTY: deploying an empty (or non-array) flow array - would wipe the live flows and purge config-node credentials.
+  - LAYOUT LOSS: nodes that keep their id but lose their x/y (array rebuilt from compact/partial data).
+  - CONFIG-NODE LOSS: config nodes disappearing - Node-RED deletes their stored credentials; backups never contain credentials.
+  - MASS REMOVAL: >30% of the live nodes removed (partial-document deploy).
+- restore_backup: validates the backup first, keeps the safety guards (skips only the revision guard), force:true overrides; warns when restored config nodes necessarily lack credentials.
+- deploy_flows force:true now overrides the revision AND the safety guards; delete_node requires force:true for config nodes; manage_tabs passes force through.
+- search_nodes: indexes every short field - including data (api-call-service: the 2026-12-05 FARO ON/OFF miss) and small objects (rules, props).
+
 ## 0.5.0 (2026-11-21)
 Single release: safe concurrency + layout + flow hygiene (28 tools).
 

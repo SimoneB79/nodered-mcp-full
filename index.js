@@ -2,6 +2,18 @@
 /**
  * nodered-mcp-full - MCP server for the Node-RED Admin API
  *
+ * v0.5.1 - pre-deploy diff + safety guards (2026-12-06, after the 2026-12-05 incident):
+ *   - every write computes the full before/after document diff BEFORE deploying;
+ *     it is returned in the response (clipped) and saved next to the backup as
+ *     flows-<ts>-pre-deploy.diff.txt (rotated together with the backup)
+ *   - safety guards refuse destructive deploys (nothing written) unless force:true:
+ *     empty arrays (live wipe + credential purge), x/y drops (canvas destruction
+ *     by rebuilt/partial arrays), config-node removal (credential purge: backups
+ *     never contain credentials), mass node removal (partial-document deploy)
+ *   - restore_backup is guarded too and validates the backup first; delete_node
+ *     needs force:true for config nodes
+ *   - search_nodes indexes every short field, incl. data (api-call-service)
+ * v0.5.0 - safe concurrency + layout + flow hygiene (single release):
  * v0.5.0 - safe concurrency + layout + flow hygiene (single release):
  *   - revision guard: every deploy carries the admin-api v2 flow revision; a
  *     concurrent editor deploy => HTTP 409 version_mismatch, nothing is written
@@ -50,6 +62,7 @@ const BACKUP_DIR = process.env.NODE_RED_BACKUP_DIR || path.join(os.tmpdir(), "no
 const BACKUP_KEEP = parseInt(process.env.NODE_RED_BACKUP_KEEP || "20", 10);
 const TIMEOUT_MS = parseInt(process.env.NODE_RED_TIMEOUT_MS || "20000", 10);
 const MAX_RESPONSE_CHARS = parseInt(process.env.NODE_RED_MAX_RESPONSE_CHARS || "300000", 10);
+const MAX_DIFF_CHARS = parseInt(process.env.NODE_RED_MAX_DIFF_CHARS || "6000", 10);
 let EXTRA_HEADERS = {};
 try { EXTRA_HEADERS = JSON.parse(process.env.NODE_RED_HEADERS || "{}"); } catch { /* ignore */ }
 
@@ -257,6 +270,10 @@ function clip(text, what) {
   return text.slice(0, MAX_RESPONSE_CHARS) + "\n...[truncated " + what + "; raise NODE_RED_MAX_RESPONSE_CHARS if needed]";
 }
 function txt(obj) { return clip(typeof obj === "string" ? obj : JSON.stringify(obj, null, 1), "response"); }
+function clipN(text, max, what) {
+  if (text.length <= max) return text;
+  return text.slice(0, max) + "\n...[truncated " + what + "]";
+}
 
 // ---------------- backups ----------------
 function listBackupFiles() {
@@ -268,6 +285,7 @@ function rotateBackups() {
   while (files.length > BACKUP_KEEP) {
     const f = files.shift();
     try { fs.unlinkSync(path.join(BACKUP_DIR, f)); } catch { /* ignore */ }
+    try { fs.unlinkSync(path.join(BACKUP_DIR, f.replace(/\.json$/, ".diff.txt"))); } catch { /* ignore */ }
   }
 }
 async function backupFlows(label) {
@@ -280,12 +298,15 @@ async function backupFlows(label) {
   return name;
 }
 
-// ---------------- deploy (full array, revision-guarded, layout-gated) ----------------
-// opts.previous   the flows array the edit was based on (enables the layout gate)
+// ---------------- deploy (full array, revision-guarded, layout-gated, diff-guarded) ----------------
+// opts.previous      the flows array the edit was based on (enables the layout
+//                    gate, the pre-deploy diff and the v0.5.1 safety guards)
 // opts.allowOverlap  pass through the layout gate even if new error-level
 //                    group geometry would appear (deliberate overlaps)
-// opts.force      skip the revision guard (deliberate overwrite; used by
-//                 restore_backup and by deploy_flows force:true)
+// opts.skipRev       skip ONLY the revision guard (restore_backup: a deliberate
+//                    rollback keeps the safety guards)
+// opts.force         override BOTH the revision guard and the v0.5.1 safety
+//                    guards; overridden guards are still reported in the response
 async function deployFlows(flows, opts) {
   opts = opts || {};
   let gate = null;
@@ -297,8 +318,29 @@ async function deployFlows(flows, opts) {
       throw e;
     }
   }
+  // v0.5.1: pre-deploy diff + safety guards. Nothing is written on refusal.
+  let sg = null, diffText = null;
+  if (Array.isArray(opts.previous)) {
+    sg = safetyGuards(opts.previous, flows);
+    if (sg.blocked.length && !opts.force) {
+      const e = new Error("SAFETY GUARD: deploy REFUSED, nothing was written (live flows untouched):\n  " + sg.blocked.join("\n  ") + "\nPass force:true (deploy_flows / restore_backup / delete_node) only if this is deliberate.");
+      e.code = "safety_guard";
+      throw e;
+    }
+    diffText = flowDiffText(sg.diff);
+  }
   const backup = await backupFlows("pre-deploy");
-  const useRev = !opts.force && lastRev;
+  let diffFile = null;
+  if (diffText !== null) {
+    diffFile = backup.replace(/\.json$/, ".diff.txt");
+    try {
+      const head = "# nodered-mcp pre-deploy diff " + new Date().toISOString() + "\n" +
+        "# backup: " + backup + " | nodes: " + opts.previous.length + " -> " + (Array.isArray(flows) ? flows.length : "n/a") +
+        (opts.force && sg && sg.blocked.length ? " | FORCE: safety guards overridden (" + sg.blocked.length + ")" : "") + "\n";
+      fs.writeFileSync(path.join(BACKUP_DIR, diffFile), head + diffText + "\n");
+    } catch (e) { diffFile = null; }
+  }
+  const useRev = !(opts.force || opts.skipRev) && lastRev;
   const body = useRev ? { flows: flows, rev: lastRev } : flows;
   const hdr = { "Node-RED-Deployment-Type": "flows" };
   if (useRev) hdr["Node-RED-API-Version"] = "v2";
@@ -315,6 +357,15 @@ async function deployFlows(flows, opts) {
   }
   const out = { ok: true, http: r.status, backup: backup, revision_guard: useRev ? "on" : "off", nodes: Array.isArray(flows) ? flows.length : "n/a" };
   if (gate && gate.newWarnings.length) out.layout_warnings = gate.newWarnings;
+  if (sg) {
+    if (sg.blocked.length) out.overridden_guards = sg.blocked.map(function (m) { return m.split(":")[0]; });
+    if (sg.warnings.length) out.warnings = sg.warnings;
+  }
+  if (diffFile) {
+    out.diff_file = diffFile;
+    out.diff = clipN(diffText, MAX_DIFF_CHARS, "diff (full version saved in " + diffFile + ")");
+    out.diff_counts = sg.diff.counts;
+  }
   return out;
 }
 
@@ -494,7 +545,15 @@ function searchNodes(flows, a) {
     if (a.tab_id && n.z !== a.tab_id) return;
     const tabNode = n.z ? byId.get(n.z) : null;
     const tab = tabNode ? (tabNode.label || tabNode.name || tabNode.id) : (n.z || "config/global");
-    const hay = [n.id, n.type, n.name || "", n.topic || "", n.entity_id || "", n.url || ""].join(" ").toLowerCase();
+    const hayParts = [n.id, n.type, n.name || "", n.topic || "", n.entity_id || "", n.url || ""];
+    for (const k of Object.keys(n)) {
+      if (k === "func" || k === "template" || k === "info" || k === "wires" || k === "style" || k === "credentials") continue;
+      const v = n[k];
+      if (typeof v === "string") { if (v && v.length <= 300 && hayParts.indexOf(v) < 0) hayParts.push(v); }
+      else if (typeof v === "number" || typeof v === "boolean") { const s = String(v); if (hayParts.indexOf(s) < 0) hayParts.push(s); }
+      else if (v && typeof v === "object") { try { const s = JSON.stringify(v); if (s.length <= 400 && hayParts.indexOf(s) < 0) hayParts.push(s); } catch (e) { /* ignore */ } }
+    }
+    const hay = hayParts.join(" ").toLowerCase();
     let hit = hay.indexOf(q) >= 0;
     let snippet = null;
     if (!hit && typeof n.func === "string") {
@@ -506,6 +565,7 @@ function searchNodes(flows, a) {
     if (n.topic) item.topic = n.topic;
     if (n.entity_id) item.entity_id = n.entity_id;
     if (n.url) item.url = n.url;
+    if (n.data !== undefined) item.data = n.data;
     if (isDisabled(n)) item.disabled = true;
     item.match = hit ? "fields" : "func";
     if (snippet !== null) item.snippet = snippet;
@@ -557,6 +617,68 @@ function nodeDiff(before, after) {
     if (a !== b) out.push(k + ": " + trunc(a, 90) + "  ->  " + trunc(b, 90));
   });
   return out;
+}
+
+// ---------------- pre-deploy diff + safety guards (v0.5.1) ----------------
+function configLike(n) {
+  if (!n || !n.type) return false;
+  if (isConfigType(n.type)) return true;
+  return !n.z && n.type !== "tab" && n.type !== "subflow" && n.type !== "group";
+}
+function flowDiff(prev, next) {
+  const prevArr = Array.isArray(prev) ? prev : [];
+  const nextArr = Array.isArray(next) ? next : [];
+  const prevById = new Map(); prevArr.forEach(function (n) { if (n && n.id) prevById.set(n.id, n); });
+  const nextById = new Map(); nextArr.forEach(function (n) { if (n && n.id) nextById.set(n.id, n); });
+  const added = [], removed = [], changed = [];
+  nextArr.forEach(function (n) {
+    if (!n || !n.id) return;
+    if (!prevById.has(n.id)) { added.push(n); return; }
+    const d = nodeDiff(prevById.get(n.id), n);
+    if (d.length) changed.push({ id: n.id, type: n.type, name: n.name || null, changes: d });
+  });
+  prevArr.forEach(function (n) {
+    if (!n || !n.id) return;
+    if (!nextById.has(n.id)) removed.push(n);
+  });
+  return { added: added, removed: removed, changed: changed, counts: { added: added.length, removed: removed.length, changed: changed.length } };
+}
+function flowDiffText(diff) {
+  const lines = ["nodes: +" + diff.counts.added + " added, -" + diff.counts.removed + " removed, ~" + diff.counts.changed + " changed"];
+  diff.removed.forEach(function (n) { lines.push("  - REMOVED " + displayName(n) + " [" + n.type + "] id=" + n.id); });
+  diff.added.forEach(function (n) { lines.push("  + ADDED " + displayName(n) + " [" + n.type + "] id=" + n.id); });
+  diff.changed.forEach(function (c) {
+    lines.push("  ~ CHANGED " + (c.name || c.type) + " id=" + c.id);
+    c.changes.forEach(function (l) { lines.push("      " + l); });
+  });
+  return lines.join("\n");
+}
+function safetyGuards(prev, next) {
+  const prevArr = Array.isArray(prev) ? prev : [];
+  const nextArr = Array.isArray(next) ? next : [];
+  const nextById = new Map(); nextArr.forEach(function (n) { if (n && n.id) nextById.set(n.id, n); });
+  const diff = flowDiff(prev, next);
+  const blocked = [], warnings = [];
+  if (nextArr.length === 0) {
+    blocked.push("EMPTY DEPLOY: the new flow array is empty (or not an array) - deploying it would WIPE the live flows, and Node-RED PURGES every config-node credential when the nodes disappear. Credentials are NOT in backups: unrecoverable. If an empty instance is really intended, pass force:true.");
+  }
+  const xyDrop = [];
+  prevArr.forEach(function (n) {
+    if (n && typeof n.x === "number" && n.id && nextById.has(n.id) && typeof nextById.get(n.id).x !== "number") xyDrop.push(n);
+  });
+  if (xyDrop.length) {
+    blocked.push("LAYOUT LOSS: " + xyDrop.length + " node(s) keep their id but LOSE their x/y canvas coordinates (e.g. " + xyDrop.slice(0, 3).map(displayName).join(", ") + "). The array looks rebuilt from compact/partial data: deploying it breaks the editor canvas. Use patch_node/patch_batch (the server-side merge preserves everything) or send the full document with x/y. Pass force:true only if deliberate.");
+  }
+  const cfgLoss = prevArr.filter(function (n) { return configLike(n) && n.id && !nextById.has(n.id); });
+  if (cfgLoss.length) {
+    blocked.push("CONFIG-NODE LOSS: " + cfgLoss.length + " config node(s) would be removed (" + cfgLoss.slice(0, 3).map(displayName).join(", ") + "). When a config node disappears Node-RED DELETES its stored credentials, and backups never contain credentials: broker/server logins would have to be re-entered manually in the editor. Pass force:true only if deliberate.");
+  }
+  if (diff.counts.removed > 5 && prevArr.length && diff.counts.removed > prevArr.length * 0.3) {
+    blocked.push("MASS REMOVAL: this deploy removes " + diff.counts.removed + " of " + prevArr.length + " nodes - it looks like a PARTIAL document (e.g. one tab only). Full-tab deletion belongs to manage_tabs (op=delete, force) or delete_node. Pass force:true only if deliberate.");
+  } else if (diff.counts.removed > 5) {
+    warnings.push("this deploy removes " + diff.counts.removed + " nodes");
+  }
+  return { blocked: blocked, warnings: warnings, diff: diff };
 }
 
 function newId() { return crypto.randomBytes(8).toString("hex"); }
@@ -886,7 +1008,7 @@ server.tool("get_node", "Get a single node by id (exact config, function code, w
   return { content: [{ type: "text", text: txt(out) }] };
 });
 
-server.tool("search_nodes", "Find nodes by text across name, type, id, topic, entity, url AND function code (code matches returned separately with a snippet). Much cheaper than get_flow when hunting specific nodes. Optional type and tab_id filters; limit default 30.", {
+server.tool("search_nodes", "Find nodes by text across name, type, id, topic, entity, url, data (api-call-service) and every other short field or small object (rules, props...), plus function code (code matches returned separately with a snippet). Much cheaper than get_flow when hunting specific nodes. Optional type and tab_id filters; limit default 30.", {
   query: z.string(), type: z.string().optional(), tab_id: z.string().optional(), limit: z.number().int().optional()
 }, async (a) => {
   const flows = await fetchFlows();
@@ -991,9 +1113,9 @@ server.tool("upsert_node", "Create a new node (auto id; position chosen in the f
   return { content: [{ type: "text", text: txt(Object.assign({ action: action, node_id: theNode.id, validation: val }, res)) }] };
 });
 
-server.tool("delete_node", "Delete one node by id and clean every wire pointing to it. splice:true (single-output nodes only) rewires its inputs directly to its outputs - bypass semantics. dry_run:true previews. Applying requires confirm:true.", {
-  node_id: z.string(), splice: z.boolean().optional(), confirm: z.boolean().optional(), dry_run: z.boolean().optional()
-}, async ({ node_id, splice, confirm, dry_run }) => {
+server.tool("delete_node", "Delete one node by id and clean every wire pointing to it. splice:true (single-output nodes only) rewires its inputs directly to its outputs - bypass semantics. dry_run:true previews. Applying requires confirm:true. Deleting a CONFIG node additionally requires force:true (Node-RED purges its stored credentials when it disappears).", {
+  node_id: z.string(), splice: z.boolean().optional(), confirm: z.boolean().optional(), dry_run: z.boolean().optional(), force: z.boolean().optional()
+}, async ({ node_id, splice, confirm, dry_run, force }) => {
   if (READ_ONLY) throw new Error(readOnlyError());
   const flows = await fetchFlows();
   const n = flows.find(function (x) { return x.id === node_id; });
@@ -1007,7 +1129,7 @@ server.tool("delete_node", "Delete one node by id and clean every wire pointing 
   const val = validateFlows(next);
   if (dry_run) return { content: [{ type: "text", text: txt({ dry_run: true, deleting: n, validation: val }) }] };
   if (!confirm) throw new Error("pass confirm:true to delete");
-  const res = await deployFlows(next, { previous: flows });
+  const res = await deployFlows(next, { previous: flows, force: force });
   return { content: [{ type: "text", text: txt(Object.assign({ deleted: node_id, spliced: !!splice, validation: val }, res)) }] };
 });
 
@@ -1054,7 +1176,7 @@ server.tool("bypass_node", "Reroute every wire AROUND one node (single-output no
   return { content: [{ type: "text", text: txt(Object.assign({ bypassed: node_id, now_disabled: true, rewired_to: (n.wires && n.wires[0]) || [], validation: val }, res)) }] };
 });
 
-server.tool("deploy_flows", "Deploy a FULL flow array (the only safe deploy type). Validates it is an array, takes an automatic backup first, and carries the flow revision: a concurrent editor deploy results in 409 and NOTHING is written. force:true skips the revision guard (use only to overwrite a concurrent deploy on purpose). dry_run:true validates without deploying. Deploying requires confirm:true.", {
+server.tool("deploy_flows", "Deploy a FULL flow array (the only safe deploy type). Validates it is an array, takes an automatic backup first, computes the full before/after diff (returned + saved next to the backup) and carries the flow revision: a concurrent editor deploy results in 409 and NOTHING is written. SAFETY GUARDS refuse (nothing written, unless force:true): empty arrays, dropping the x/y of existing nodes, removing config nodes (their credentials are purged and NOT recoverable from backups), removing >30% of the live nodes (partial-document deploy). Prefer patch_node/patch_batch, which merge server-side. force:true overrides the revision guard AND the safety guards. dry_run:true validates without deploying. Deploying requires confirm:true.", {
   flows: z.array(z.unknown()), confirm: z.boolean().optional(), backup_label: z.string().optional(), dry_run: z.boolean().optional(), force: z.boolean().optional(), allow_overlap: z.boolean().optional()
 }, async ({ flows, confirm, backup_label, dry_run, force, allow_overlap }) => {
   if (READ_ONLY) throw new Error(readOnlyError());
@@ -1135,7 +1257,7 @@ server.tool("manage_tabs", "Tab lifecycle: create (returns the new tab id - use 
   const val = validateFlows(next);
   if (a.dry_run) return { content: [{ type: "text", text: txt({ dry_run: true, op: a.op, result: result, validation: val }) }] };
   if (!a.confirm) throw new Error("pass confirm:true to apply");
-  const res = await deployFlows(next, { previous: flows });
+  const res = await deployFlows(next, { previous: flows, force: a.force });
   return { content: [{ type: "text", text: txt(Object.assign({ op: a.op, result: result, validation: val }, res)) }] };
 });
 
@@ -1545,18 +1667,26 @@ server.tool("list_backups", "List automatic pre-deploy backups available for res
   return { content: [{ type: "text", text: txt(listBackupFiles()) }] };
 });
 
-server.tool("restore_backup", "Restore a backup file (name from list_backups). Requires confirm:true. This is a deliberate rollback: it skips the revision guard by design.", {
+server.tool("restore_backup", "Restore a backup file (name from list_backups). Requires confirm:true. Deliberate rollback: skips the revision guard but KEEPS the safety guards - empty or degraded backups (missing x/y, missing config nodes) are refused; force:true overrides (and skips backup validation). The backup is validated first, the before/after diff is returned and saved next to the backup. NB: backups NEVER contain config-node credentials (re-enter broker/server logins in the editor if they were purged).", {
   file: z.string(),
-  confirm: z.boolean()
-}, async ({ file, confirm }) => {
+  confirm: z.boolean(),
+  force: z.boolean().optional()
+}, async ({ file, confirm, force }) => {
   if (READ_ONLY) throw new Error(readOnlyError());
   if (!confirm) throw new Error("pass confirm:true to restore");
   const safe = path.basename(file);
   const full = path.join(BACKUP_DIR, safe);
   if (!fs.existsSync(full)) throw new Error("backup not found: " + safe);
   const flows = JSON.parse(fs.readFileSync(full, "utf8"));
-  const res = await deployFlows(flows, { force: true });
-  return { content: [{ type: "text", text: txt(Object.assign({ restored: safe }, res)) }] };
+  const val = validateFlows(flows);
+  if (!val.ok && !force) throw new Error("backup " + safe + " failed validation, refusing to restore: " + val.errors.slice(0, 5).join("; ") + " (pass force:true to restore anyway)");
+  const cur = await fetchFlows();
+  const curIds = new Set(cur.map(function (n) { return n && n.id; }));
+  const cfgNew = flows.filter(function (n) { return n && n.id && configLike(n) && !curIds.has(n.id); });
+  const res = await deployFlows(flows, { previous: cur, skipRev: true, force: force });
+  const extra = {};
+  if (cfgNew.length) extra.credentials_warning = "these restored config nodes have NO credentials in the backup (backups never contain them): re-enter their logins in the editor -> " + cfgNew.map(displayName).join(", ");
+  return { content: [{ type: "text", text: txt(Object.assign({ restored: safe, validation: val }, extra, res)) }] };
 });
 
 server.tool("list_node_types", "List installed palette modules and node types", {}, async () => {
